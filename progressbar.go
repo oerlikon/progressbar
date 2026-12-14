@@ -23,7 +23,7 @@ import (
 // ProgressBar is a simple customizable progress bar.
 // It is safe for concurrent use by multiple goroutines.
 type ProgressBar struct {
-	sync.Mutex
+	mu     sync.Mutex
 	state  state
 	config config
 }
@@ -316,7 +316,9 @@ func New64(max int64, options ...Option) *ProgressBar {
 		b.config.predictTime = false
 	}
 
-	b.config.maxHumanized, b.config.maxHumanizedSuffix = humanizeBytes(float64(b.config.max))
+	if b.config.showBytes {
+		b.config.maxHumanized, b.config.maxHumanizedSuffix = humanizeBytes(float64(b.config.max))
+	}
 	b.checkTrickyWidths()
 
 	b.state.startTime = b.config.now()
@@ -358,23 +360,24 @@ func Default(max int64, description ...string) *ProgressBar {
 
 // String returns progress bar's current rendering.
 func (p *ProgressBar) String() string {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.state.rendered
 }
 
-// Reset resets progress bar to initial state.
+// Reset resets progress bar to initial state so it can be run again.
+// It is meant to be called after Finish or Stop.
 func (p *ProgressBar) Reset() {
-	p.Lock()
+	p.mu.Lock()
 	p.state = state{startTime: p.config.now()}
-	p.Unlock()
+	p.mu.Unlock()
 }
 
 // Finish fills progress bar to full and starts a new line.
 func (p *ProgressBar) Finish() error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	if !p.state.finished {
 		if !p.config.ignoreLength {
@@ -397,8 +400,8 @@ func (p *ProgressBar) Finish() error {
 
 // Stop stops progress bar at current state.
 func (p *ProgressBar) Stop() error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	if !p.state.finished {
 		p.state.stopped = true
@@ -413,32 +416,32 @@ func (p *ProgressBar) Stop() error {
 
 // Add adds specified delta to progress bar's current value.
 func (p *ProgressBar) Add(delta int) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.add(int64(delta))
 }
 
 // Add64 adds specified delta to progress bar's current value.
 func (p *ProgressBar) Add64(delta int64) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.add(delta)
 }
 
 // Set sets progress bar's current value.
 func (p *ProgressBar) Set(value int) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.add(int64(value) - int64(p.state.currentBytes))
 }
 
 // Set64 sets progress bar's current value.
 func (p *ProgressBar) Set64(value int64) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.add(value - int64(p.state.currentBytes))
 }
@@ -450,6 +453,7 @@ func (p *ProgressBar) add(delta int64) error {
 	if p.config.ignoreLength {
 		p.state.currentNum %= p.config.max
 	} else if p.state.currentNum > p.config.max {
+		p.state.currentNum -= delta // leave state unchanged on error
 		return errors.New("current number exceeds max")
 	}
 
@@ -472,7 +476,7 @@ func (p *ProgressBar) add(delta int64) error {
 			if p.state.counterNumSinceLast > 0 {
 				// reset counter time approx every half second to take rolling average
 				t := now.Sub(p.state.counterTime).Seconds()
-				if t > 0.382 || len(p.state.counterLastTenRates) == 0 {
+				if t > 0.382 || (len(p.state.counterLastTenRates) == 0 && t > 0) {
 					p.addRate(float64(p.state.counterNumSinceLast) / t)
 					p.state.counterNumSinceLast = 0
 					p.state.counterTime = now
@@ -482,8 +486,7 @@ func (p *ProgressBar) add(delta int64) error {
 			}
 		} else {
 			p.state.counterLastTenRates = make([]float64, 0, 10)
-			if p.state.counterNumSinceLast > 0 {
-				t := now.Sub(p.state.startTime).Seconds()
+			if t := now.Sub(p.state.startTime).Seconds(); p.state.counterNumSinceLast > 0 && t > 0 {
 				p.addRate(float64(p.state.counterNumSinceLast) / t)
 				p.state.counterNumSinceLast = 0
 			}
@@ -523,16 +526,16 @@ func (p *ProgressBar) addRate(rate float64) {
 
 // Clear erases progress bar from the current line.
 func (p *ProgressBar) Clear() error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return clearProgressBar(&p.config, &p.state)
 }
 
 // SetDescription changes progress bar's description label.
 func (p *ProgressBar) SetDescription(s string) {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	p.config.description = s
 
@@ -543,55 +546,58 @@ func (p *ProgressBar) SetDescription(s string) {
 
 // Max returns progress bar's maximum value.
 func (p *ProgressBar) Max() int {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return int(p.config.max)
 }
 
 // Max64 returns progress bar's maximum value.
 func (p *ProgressBar) Max64() int64 {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.config.max
 }
 
 // AddMax adds specified delta to progress bar's maximum value.
 func (p *ProgressBar) AddMax(delta int) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.setMax(p.config.max + int64(delta))
 }
 
 // AddMax64 adds specified delta to progress bar's maximum value.
 func (p *ProgressBar) AddMax64(delta int64) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.setMax(p.config.max + delta)
 }
 
 // SetMax sets progress bar's maximum value at which it's considered full.
 func (p *ProgressBar) SetMax(max int) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.setMax(int64(max))
 }
 
 // SetMax64 sets progress bar's maximum value at which it's considered full.
 func (p *ProgressBar) SetMax64(max int64) error {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	return p.setMax(max)
 }
 
 func (p *ProgressBar) setMax(max int64) error {
-	if p.config.max < 0 {
+	if max < 0 {
 		return errors.New("max must be nonnegative")
+	}
+	if p.config.ignoreLength {
+		return errors.New("cannot set max of a spinner")
 	}
 
 	p.config.max = max
@@ -658,15 +664,14 @@ func (p *ProgressBar) checkTrickyWidths() {
 
 // State returns progress bar's current state.
 func (p *ProgressBar) State() State {
-	p.Lock()
-	defer p.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
 	s := State{
 		CurrentBytes: p.state.currentBytes,
 		SecondsSince: p.config.now().Sub(p.state.startTime).Seconds(),
 	}
 	if !p.config.ignoreLength && s.CurrentBytes > 0 {
-		s.CurrentPercent = 0.0
 		if p.config.max > 0 {
 			s.CurrentPercent = s.CurrentBytes / float64(p.config.max)
 		}
@@ -707,23 +712,23 @@ func renderProgressBar(c *config, s *state, now time.Time) (int, error) {
 					currentHumanize, currentSuffix = humanizeBytes(s.currentBytes)
 				}
 				if currentSuffix == c.maxHumanizedSuffix || currentSuffix == "" {
-					sb.WriteString(fmt.Sprintf("%s/%s %s",
-						currentHumanize, c.maxHumanized, c.maxHumanizedSuffix))
+					fmt.Fprintf(&sb, "%s/%s %s",
+						currentHumanize, c.maxHumanized, c.maxHumanizedSuffix)
 				} else {
-					sb.WriteString(fmt.Sprintf("%s %s/%s %s",
-						currentHumanize, currentSuffix, c.maxHumanized, c.maxHumanizedSuffix))
+					fmt.Fprintf(&sb, "%s %s/%s %s",
+						currentHumanize, currentSuffix, c.maxHumanized, c.maxHumanizedSuffix)
 				}
 			} else {
-				sb.WriteString(fmt.Sprintf("%.0f/%d", s.currentBytes, c.max))
+				fmt.Fprintf(&sb, "%.0f/%d", s.currentBytes, c.max)
 			}
 		} else {
 			if c.showBytes {
 				currentHumanize, currentSuffix := humanizeBytes(s.currentBytes)
-				sb.WriteString(fmt.Sprintf("%s %s", currentHumanize, currentSuffix))
+				fmt.Fprintf(&sb, "%s %s", currentHumanize, currentSuffix)
 			} else if !s.finished || s.stopped {
-				sb.WriteString(fmt.Sprintf("%.0f/%s", s.currentBytes, "?"))
+				fmt.Fprintf(&sb, "%.0f/?", s.currentBytes)
 			} else {
-				sb.WriteString(fmt.Sprintf("%.0f/%.0f", s.currentBytes, s.currentBytes))
+				fmt.Fprintf(&sb, "%.0f/%.0f", s.currentBytes, s.currentBytes)
 			}
 		}
 	}
@@ -746,7 +751,7 @@ func renderProgressBar(c *config, s *state, now time.Time) (int, error) {
 			sb.WriteString(", ")
 		}
 		currentHumanize, currentSuffix := humanizeBytes(rate)
-		sb.WriteString(fmt.Sprintf("%s %s/s", currentHumanize, currentSuffix))
+		fmt.Fprintf(&sb, "%s %s/s", currentHumanize, currentSuffix)
 	}
 
 	// format rate as iterations per second/minute/hour
@@ -757,11 +762,11 @@ func renderProgressBar(c *config, s *state, now time.Time) (int, error) {
 			sb.WriteString(", ")
 		}
 		if rate > 1.618 || rate == 0 {
-			sb.WriteString(fmt.Sprintf("%0.0f %s/s", math.Round(rate), c.iterationString))
+			fmt.Fprintf(&sb, "%0.0f %s/s", math.Round(rate), c.iterationString)
 		} else if 60*rate > 1.618 {
-			sb.WriteString(fmt.Sprintf("%0.0f %s/min", math.Round(60*rate), c.iterationString))
+			fmt.Fprintf(&sb, "%0.0f %s/min", math.Round(60*rate), c.iterationString)
 		} else {
-			sb.WriteString(fmt.Sprintf("%0.0f %s/h", math.Round(3600*rate), c.iterationString))
+			fmt.Fprintf(&sb, "%0.0f %s/h", math.Round(3600*rate), c.iterationString)
 		}
 	}
 	if sb.Len() > 0 {
@@ -807,7 +812,7 @@ func renderProgressBar(c *config, s *state, now time.Time) (int, error) {
 			amend += 1 // another space
 		}
 
-		c.width = width - getStringWidth(c, c.description) - 8 - amend - sb.Len() - len(leftBrac) - len(rightBrac)
+		c.width = width - getStringWidth(c, c.description) - 8 - amend - getStringWidth(c, sb.String()) - len(leftBrac) - len(rightBrac)
 		s.currentSaucerSize = int(float64(s.currentPercent) / 100 * float64(c.width))
 	}
 
@@ -920,16 +925,8 @@ func writeString(c *config, str string) error {
 	if !c.visible {
 		return nil
 	}
-	if _, err := io.WriteString(c.writer, str); err != nil {
-		return err
-	}
-	if f, ok := c.writer.(*os.File); ok {
-		// ignore any errors in Sync(), as stdout
-		// can't be synced on some operating systems
-		// like Debian 9 (Stretch)
-		_ = f.Sync()
-	}
-	return nil
+	_, err := io.WriteString(c.writer, str)
+	return err
 }
 
 // Reader is an io.Reader with a progress bar.
@@ -949,7 +946,8 @@ func NewReader(r io.Reader, bar *ProgressBar) Reader {
 // Read reads buffer p and adds the number of bytes read to the progress bar.
 func (r *Reader) Read(p []byte) (n int, err error) {
 	n, err = r.r.Read(p)
-	if err == nil {
+	// a reader may return n > 0 bytes together with a non-nil error (e.g. io.EOF)
+	if n > 0 {
 		_ = r.bar.Add(n)
 	}
 	return n, err
@@ -996,8 +994,13 @@ func humanizeBytes(x float64) (string, string) {
 	if x < 10 {
 		return fmt.Sprintf("%.0f", x), sizes[0]
 	}
-	e := math.Floor(logn(x, 1000))
-	val, suffix := math.Floor(x/math.Pow(1000, e)*10+0.5)/10, sizes[int(e)]
+	// values too big for the largest unit are still shown in it
+	e := min(math.Floor(logn(x, 1000)), float64(len(sizes)-1))
+	val := math.Floor(x/math.Pow(1000, e)*10+0.5) / 10
+	if val >= 999.5 && int(e) < len(sizes)-1 {
+		val, e = 1, e+1 // would be shown as 1000, use the next unit instead
+	}
+	suffix := sizes[int(e)]
 	if val < 10 {
 		return fmt.Sprintf("%.1f", val), suffix
 	}
